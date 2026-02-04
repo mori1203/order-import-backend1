@@ -1,32 +1,40 @@
 const express = require("express");
 const cors = require("cors");
 const axios = require("axios");
-const Database = require("better-sqlite3");
+const sqlite3 = require("sqlite3").verbose();
+const path = require("path");
 
 const app = express();
-const PORT = 4000;
+const PORT = process.env.PORT || 4000;
 
 app.use(cors());
 app.use(express.json());
 
 /* =====================
-   Database
+   Database (SQLite3)
 ===================== */
 
-const db = new Database("database.db");
+const dbPath = path.join(__dirname, "database.db");
+const db = new sqlite3.Database(dbPath, (err) => {
+  if (err) {
+    console.error("❌ SQLite connection error:", err);
+  } else {
+    console.log("✅ SQLite connected");
+  }
+});
 
 // 商品
-db.prepare(`
+db.run(`
   CREATE TABLE IF NOT EXISTS products (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT,
     price INTEGER,
     stock INTEGER
   )
-`).run();
+`);
 
 // 訂單（order_no 唯一）
-db.prepare(`
+db.run(`
   CREATE TABLE IF NOT EXISTS orders (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     order_no TEXT UNIQUE,
@@ -35,10 +43,10 @@ db.prepare(`
     amount INTEGER,
     created_at TEXT
   )
-`).run();
+`);
 
 // 匯入紀錄
-db.prepare(`
+db.run(`
   CREATE TABLE IF NOT EXISTS import_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     source TEXT,
@@ -46,7 +54,7 @@ db.prepare(`
     skipped INTEGER,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
   )
-`).run();
+`);
 
 /* =====================
    Utils
@@ -93,15 +101,23 @@ app.get("/", (req, res) => {
 ===================== */
 
 app.get("/api/products", (req, res) => {
-  res.json(db.prepare("SELECT * FROM products").all());
+  db.all("SELECT * FROM products", (err, rows) => {
+    if (err) return res.status(500).json({ error: err.message });
+    res.json(rows);
+  });
 });
 
 app.post("/api/products", (req, res) => {
   const { name, price, stock } = req.body;
-  db.prepare(
-    `INSERT INTO products (name, price, stock) VALUES (?, ?, ?)`
-  ).run(name, price || 0, stock || 0);
-  res.json({ success: true });
+
+  db.run(
+    `INSERT INTO products (name, price, stock) VALUES (?, ?, ?)`,
+    [name, price || 0, stock || 0],
+    err => {
+      if (err) return res.status(500).json({ error: err.message });
+      res.json({ success: true });
+    }
+  );
 });
 
 /* =====================
@@ -132,11 +148,13 @@ app.post("/api/import-from-sheet", async (req, res) => {
     let added = 0;
     let skipped = 0;
 
-    const insert = db.prepare(`
+    const insertSql = `
       INSERT OR IGNORE INTO orders
       (order_no, customer, product, amount, created_at)
       VALUES (?, ?, ?, ?, datetime('now'))
-    `);
+    `;
+
+    const stmt = db.prepare(insertSql);
 
     rows.forEach(r => {
       if (!r.order_no || !r.customer) {
@@ -144,27 +162,28 @@ app.post("/api/import-from-sheet", async (req, res) => {
         return;
       }
 
-      const info = insert.run(
-        r.order_no,
-        r.customer,
-        r.product || "",
-        Number(r.amount || 0)
+      stmt.run(
+        [r.order_no, r.customer, r.product || "", Number(r.amount || 0)],
+        function () {
+          if (this.changes === 0) skipped++;
+          else added++;
+        }
+      );
+    });
+
+    stmt.finalize(() => {
+      db.run(
+        `INSERT INTO import_logs (source, added, skipped) VALUES (?, ?, ?)`,
+        ["google-sheet", added, skipped]
       );
 
-      if (info.changes === 0) skipped++;
-      else added++;
+      res.json({
+        success: true,
+        ordersAdded: added,
+        skipped
+      });
     });
 
-    db.prepare(`
-      INSERT INTO import_logs (source, added, skipped)
-      VALUES (?, ?, ?)
-    `).run("google-sheet", added, skipped);
-
-    res.json({
-      success: true,
-      ordersAdded: added,
-      skipped
-    });
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: "Import failed" });
@@ -176,14 +195,20 @@ app.post("/api/import-from-sheet", async (req, res) => {
 ===================== */
 
 app.get("/api/import-logs", (req, res) => {
-  res.json(
-    db.prepare("SELECT * FROM import_logs ORDER BY created_at DESC").all()
+  db.all(
+    "SELECT * FROM import_logs ORDER BY created_at DESC",
+    (err, rows) => {
+      if (err) return res.status(500).json({ error: err.message });
+      res.json(rows);
+    }
   );
 });
 
 app.delete("/api/import-logs", (req, res) => {
-  db.prepare("DELETE FROM import_logs").run();
-  res.json({ success: true });
+  db.run("DELETE FROM import_logs", err => {
+    if (err) return res.status(500).json({ error: err.message });
+    res.json({ success: true });
+  });
 });
 
 /* =====================
@@ -191,5 +216,5 @@ app.delete("/api/import-logs", (req, res) => {
 ===================== */
 
 app.listen(PORT, "0.0.0.0", () => {
-  console.log(`🚀 Backend running at http://0.0.0.0:${PORT}`);
+  console.log(`🚀 Backend running on port ${PORT}`);
 });
